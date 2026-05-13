@@ -14,15 +14,16 @@ def hash_email(email: str | None) -> str:
 
 
 def hash_phone(phone: str | None) -> str:
-    """Normalize phone to E.164 format then hash."""
+    """
+    Meta spec: digits only with country code, NO leading '+', then SHA-256.
+    A 10-digit US number gets a leading '1' assumed.
+    """
     if not phone or not phone.strip():
         return ""
-    digits = re.sub(r"[^\d]", "", phone.strip())
+    digits = re.sub(r"\D", "", phone.strip())
     if len(digits) == 10:
         digits = "1" + digits
-    if not digits.startswith("+"):
-        digits = "+" + digits
-    return _sha256(digits)
+    return _sha256(digits) if digits else ""
 
 
 def hash_name(name: str | None) -> str:
@@ -37,10 +38,19 @@ def hash_field(value: str | None) -> str:
     return _sha256(value)
 
 
+def hash_country(country: str | None) -> str:
+    """Meta spec: 2-letter ISO code, lowercase, SHA-256. Defaults to 'us'."""
+    if not country or not country.strip():
+        return _sha256("us")
+    c = re.sub(r"[^A-Za-z]", "", country).lower()[:2]
+    return _sha256(c or "us")
+
+
 def prepare_contact_row(contact: dict, normalized_value: int) -> list:
     """Prepare a single contact row for Meta upload.
     Schema: [EMAIL, PHONE, FN, LN, CT, ST, ZIP, COUNTRY, LOOKALIKE_VALUE]
-    LOOKALIKE_VALUE is the LTV percentile (0-100), not hashed.
+    All PII fields are SHA-256 hashed (Meta requires this).
+    LOOKALIKE_VALUE is the LTV percentile (0-100), NOT hashed.
     """
     return [
         hash_email(contact.get("email")),
@@ -50,6 +60,6 @@ def prepare_contact_row(contact: dict, normalized_value: int) -> list:
         hash_field(contact.get("city")),
         hash_field(contact.get("state")),
         hash_field(contact.get("postalCode")),
-        (contact.get("country") or "us").lower().strip(),
+        hash_country(contact.get("country")),
         normalized_value,
     ]

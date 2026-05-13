@@ -25,6 +25,7 @@ services:
       - .env
     volumes:
       - ./logs:/app/logs
+      - ./backend/scripts:/app/scripts
     depends_on:
       postgres:
         condition: service_healthy

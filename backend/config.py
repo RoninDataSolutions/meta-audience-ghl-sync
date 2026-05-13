@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
 
     # App
-    SYNC_SCHEDULE_CRON: str = "0 2 * * *"
+    SYNC_SCHEDULE_CRON: str = "0 */6 * * *"
     WEB_PORT: int = 9876
     LOG_LEVEL: str = "INFO"
 

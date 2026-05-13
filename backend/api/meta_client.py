@@ -74,7 +74,13 @@ async def create_custom_audience(
     name: str,
     description: str,
     creds: "AccountCredentials | None" = None,
+    is_value_based: bool = True,
 ) -> dict:
+    """
+    Set is_value_based=False for a plain prospecting/exclusion audience.
+    Value-based requires every row to carry a numeric LOOKALIKE_VALUE column
+    AND benefits from variance — use it only when uploading LTV percentiles.
+    """
     acct = _ad_account(creds)
     result = await _request(
         "post",
@@ -85,11 +91,11 @@ async def create_custom_audience(
             "subtype": "CUSTOM",
             "description": description,
             "customer_file_source": "USER_PROVIDED_ONLY",
-            "is_value_based": True,
+            "is_value_based": is_value_based,
         },
     )
     audience_id = result.get("id")
-    logger.info(f"Created Meta Custom Audience: {name} (ID: {audience_id})")
+    logger.info(f"Created Meta Custom Audience: {name} (ID: {audience_id}, value_based={is_value_based})")
     return {"id": audience_id, "name": name}
 
 
