@@ -119,17 +119,24 @@ async def run_transaction_sync(
     db: Session,
     days_back: int | None = None,
     limit: int = 5000,
+    account_id: str | None = None,
 ) -> dict:
     """
     Pull all Stripe PaymentIntents + orphan Charges, store in stripe_transactions,
     match each to a GHL contact, then recompute LTV.
-    Requires STRIPE_SECRET_KEY.
+
+    Credentials resolve via credential_resolver — per-account Stripe key in
+    AWS Secrets takes precedence over the env fallback.
     """
-    if not settings.STRIPE_SECRET_KEY:
+    from services.credential_resolver import resolve
+
+    creds = resolve(account_id=account_id, db=db)
+    stripe_api_key = creds.stripe_secret_key or settings.STRIPE_SECRET_KEY
+    if not stripe_api_key:
         return {"status": "skipped", "reason": "STRIPE_SECRET_KEY not configured"}
 
     import stripe as stripe_lib
-    stripe_lib.api_key = settings.STRIPE_SECRET_KEY
+    stripe_lib.api_key = stripe_api_key
 
     since_ts = None
     if days_back:

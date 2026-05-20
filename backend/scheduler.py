@@ -40,6 +40,7 @@ def _scheduled_daily_run():
     db = SessionLocal()
     sync_run = None
     conversion_stats = None
+    anomaly_result = None
 
     try:
         config = db.query(SyncConfig).order_by(SyncConfig.id.desc()).first()
@@ -57,7 +58,7 @@ def _scheduled_daily_run():
         asyncio.set_event_loop(loop)
         try:
             async def _run():
-                nonlocal sync_run, conversion_stats
+                nonlocal sync_run, conversion_stats, anomaly_result
 
                 # Part 1: GHL → Meta audience sync (email suppressed)
                 logger.info("Daily run: starting GHL-Meta sync...")
@@ -97,7 +98,20 @@ def _scheduled_daily_run():
                 except Exception as e:
                     logger.error(f"Daily run: SQS drain failed: {e}", exc_info=True)
 
-                # Part 5: Stripe → CAPI conversion sync (historical / fallback)
+                # Part 5: Anomaly digest (F6) — runs AFTER insights so the rules
+                # see today's data. Result is bundled into the daily email.
+                try:
+                    from services import anomaly_detector
+                    logger.info("Daily run: running anomaly detection...")
+                    anomaly_result = anomaly_detector.detect_anomalies(
+                        account_id=None, db=db, window_days=7,
+                    )
+                    logger.info(f"Daily run: {anomaly_result['counts']['total']} anomalies detected")
+                except Exception as e:
+                    logger.error(f"Daily run: anomaly detection failed: {e}", exc_info=True)
+                    anomaly_result = None
+
+                # Part 6: Stripe → CAPI conversion sync (historical / fallback)
                 if settings.STRIPE_SECRET_KEY:
                     logger.info("Daily run: starting conversion sync...")
                     result = await run_transaction_sync(db, days_back=7)
@@ -117,7 +131,7 @@ def _scheduled_daily_run():
         # Send one combined email
         if sync_run:
             try:
-                email_service.send_combined_sync_email(sync_run, conversion_stats)
+                email_service.send_combined_sync_email(sync_run, conversion_stats, anomaly_result)
             except Exception as e:
                 logger.error(f"Failed to send combined sync email: {e}")
 

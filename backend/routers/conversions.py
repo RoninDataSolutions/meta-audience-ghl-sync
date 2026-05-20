@@ -46,11 +46,13 @@ class BackfillRequest(BaseModel):
     limit: int = 500
     dry_run: bool = False
     retry_failed: bool = True
+    account_id: Optional[str] = None
 
 
 class TransactionSyncRequest(BaseModel):
     days_back: Optional[int] = None
     limit: int = 5000
+    account_id: Optional[str] = None
 
 
 class ManualMatchRequest(BaseModel):
@@ -66,15 +68,19 @@ async def stripe_conversion_webhook(request: Request, db: Session = Depends(get_
     Configure in Stripe Dashboard → Developers → Webhooks.
     Event: checkout.session.completed
     """
+    from services.credential_resolver import default_account_id, resolve
+
+    account_id = default_account_id(db)
+    creds = resolve(account_id=account_id, db=db)
+    webhook_secret = creds.stripe_webhook_secret or settings.STRIPE_WEBHOOK_SECRET
+
     payload = await request.body()
     sig_header = request.headers.get("stripe-signature")
 
-    if settings.STRIPE_WEBHOOK_SECRET:
+    if webhook_secret:
         try:
             import stripe as stripe_lib
-            event = stripe_lib.Webhook.construct_event(
-                payload, sig_header, settings.STRIPE_WEBHOOK_SECRET
-            )
+            event = stripe_lib.Webhook.construct_event(payload, sig_header, webhook_secret)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid signature: {e}")
 
@@ -91,8 +97,8 @@ async def stripe_conversion_webhook(request: Request, db: Session = Depends(get_
             return {"status": "ignored", "type": event_type}
         session = body.get("data", {}).get("object", body)
 
-    result = await process_conversion(session, db, source="webhook")
-    return result
+    # account_id forwarded so process_conversion can resolve CAPI creds from SM.
+    return await process_conversion(session, db, source="webhook", creds=creds, account_id=account_id)
 
 
 # ── CAPI backfill ────────────────────────────────────────────────────────────
@@ -104,17 +110,26 @@ async def backfill_conversions(
     db: Session = Depends(get_db),
 ):
     """Send historical stripe_transactions to Meta CAPI."""
+    # Default the account so background runs resolve CAPI creds from SM.
+    if body.account_id is None:
+        from services.credential_resolver import default_account_id
+        body.account_id = default_account_id(db)
     background_tasks.add_task(
-        _run_backfill_bg, body.days_back, body.limit, body.dry_run, body.retry_failed
+        _run_backfill_bg, body.days_back, body.limit, body.dry_run, body.retry_failed, body.account_id
     )
-    return {"status": "started", "days_back": body.days_back, "dry_run": body.dry_run}
+    return {"status": "started", "days_back": body.days_back, "dry_run": body.dry_run,
+            "account_id": body.account_id}
 
 
-async def _run_backfill_bg(days_back: int, limit: int, dry_run: bool, retry_failed: bool):
+async def _run_backfill_bg(
+    days_back: int, limit: int, dry_run: bool, retry_failed: bool, account_id: str | None
+):
     import traceback
     db = SessionLocal()
     try:
-        result = await run_capi_backfill(db, days_back, limit, dry_run, retry_failed)
+        result = await run_capi_backfill(
+            db, days_back, limit, dry_run, retry_failed, account_id=account_id,
+        )
         logger.info(f"CAPI backfill complete: {result}")
     except Exception as e:
         logger.error(f"CAPI backfill error: {e}\n{traceback.format_exc()}")
@@ -128,19 +143,24 @@ async def _run_backfill_bg(days_back: int, limit: int, dry_run: bool, retry_fail
 async def sync_stripe_transactions(
     body: TransactionSyncRequest,
     background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
 ):
     """Pull full Stripe payment history and build the transaction ledger."""
-    if not settings.STRIPE_SECRET_KEY:
+    from services.credential_resolver import default_account_id, resolve
+
+    account_id = body.account_id or default_account_id(db)
+    creds = resolve(account_id=account_id, db=db)
+    if not (creds.stripe_secret_key or settings.STRIPE_SECRET_KEY):
         raise HTTPException(status_code=400, detail="STRIPE_SECRET_KEY not configured")
-    background_tasks.add_task(_run_sync_bg, body.days_back, body.limit)
-    return {"status": "started", "days_back": body.days_back}
+    background_tasks.add_task(_run_sync_bg, body.days_back, body.limit, account_id)
+    return {"status": "started", "days_back": body.days_back, "account_id": account_id}
 
 
-async def _run_sync_bg(days_back: int | None, limit: int):
+async def _run_sync_bg(days_back: int | None, limit: int, account_id: str | None):
     import traceback
     db = SessionLocal()
     try:
-        result = await run_transaction_sync(db, days_back, limit)
+        result = await run_transaction_sync(db, days_back, limit, account_id=account_id)
         logger.info(f"Transaction sync complete: {result}")
     except Exception as e:
         logger.error(f"Transaction sync error: {e}\n{traceback.format_exc()}")
@@ -369,6 +389,7 @@ def get_conversion(conv_id: int, db: Session = Depends(get_db)):
 async def retry_conversion(conv_id: int, db: Session = Depends(get_db)):
     """Retry a failed CAPI send."""
     from services.conversion_tracker import build_capi_event, send_to_meta_capi
+    from services.credential_resolver import default_account_id, resolve
 
     conv = db.query(MatchedConversion).filter_by(id=conv_id).first()
     if not conv:
@@ -376,8 +397,9 @@ async def retry_conversion(conv_id: int, db: Session = Depends(get_db)):
     if conv.capi_status == "sent":
         return {"status": "already_sent", "id": conv_id}
 
-    dataset_id = settings.META_CAPI_DATASET_ID
-    capi_token = settings.META_CAPI_ACCESS_TOKEN
+    creds = resolve(account_id=default_account_id(db), db=db)
+    dataset_id = creds.meta_capi_dataset_id or settings.META_CAPI_DATASET_ID
+    capi_token = creds.meta_capi_access_token or settings.META_CAPI_ACCESS_TOKEN
     if not dataset_id or not capi_token:
         raise HTTPException(status_code=400, detail="CAPI credentials not configured")
 
@@ -401,7 +423,7 @@ async def retry_conversion(conv_id: int, db: Session = Depends(get_db)):
         "utm_campaign": conv.ghl_utm_campaign,
     }
 
-    event, event_id = build_capi_event(stripe_data, ghl_attribution)
+    event, event_id = build_capi_event(stripe_data, ghl_attribution, creds=creds)
     try:
         response = await send_to_meta_capi(event, dataset_id, capi_token)
         conv.capi_status = "sent"
