@@ -26,6 +26,7 @@ services:
     volumes:
       - ./logs:/app/logs
       - ./backend/scripts:/app/scripts
+      - ./ads:/app/ads:ro
     depends_on:
       postgres:
         condition: service_healthy

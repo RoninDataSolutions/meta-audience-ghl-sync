@@ -168,6 +168,99 @@ async def find_lookalike_for_source(
     return None
 
 
+# ── F1: Meta Insights ingester ──────────────────────────────────────────────
+
+INSIGHTS_FIELDS = [
+    "campaign_id", "campaign_name",
+    "adset_id", "adset_name",
+    "ad_id", "ad_name",
+    "spend", "impressions", "reach", "frequency",
+    "clicks", "ctr", "cpm", "cpc",
+    "actions", "action_values",
+]
+
+
+async def _paginate(url: str, params: dict) -> list[dict]:
+    """Walk Meta's cursor-paginated response and return all rows."""
+    out: list[dict] = []
+    next_url: str | None = url
+    next_params: dict | None = params
+    while next_url:
+        result = await _request("get", next_url, params=next_params)
+        out.extend(result.get("data", []))
+        paging = result.get("paging") or {}
+        next_url = paging.get("next")
+        next_params = None  # Meta's `next` URL already includes params + cursor
+    return out
+
+
+async def get_insights(
+    since: str,
+    until: str,
+    creds: "AccountCredentials | None" = None,
+    level: str = "ad",
+    breakdowns: list[str] | None = None,
+    time_increment: int = 1,
+) -> list[dict]:
+    """
+    Pull /insights for the configured ad account.
+    `since`/`until` are YYYY-MM-DD. `time_increment=1` returns one row per day.
+    Pass breakdowns like ["region"] or ["age", "gender"].
+    """
+    acct = _ad_account(creds)
+    params = {
+        "access_token": _token(creds),
+        "level": level,
+        "fields": ",".join(INSIGHTS_FIELDS),
+        "time_range": f'{{"since":"{since}","until":"{until}"}}',
+        "time_increment": time_increment,
+        "limit": 500,
+    }
+    if breakdowns:
+        params["breakdowns"] = ",".join(breakdowns)
+    return await _paginate(f"{BASE_URL}/{acct}/insights", params)
+
+
+async def list_adsets(creds: "AccountCredentials | None" = None) -> list[dict]:
+    """
+    List adsets with their targeting payload. The targeting field's
+    `custom_audiences` and `excluded_custom_audiences` are how we map an
+    adset to the audiences this app creates.
+    """
+    acct = _ad_account(creds)
+    params = {
+        "access_token": _token(creds),
+        "fields": "id,name,campaign_id,status,targeting",
+        "limit": 200,
+    }
+    return await _paginate(f"{BASE_URL}/{acct}/adsets", params)
+
+
+async def list_ads(creds: "AccountCredentials | None" = None) -> list[dict]:
+    """List ads with their creative IDs — used to join performance back to creatives."""
+    acct = _ad_account(creds)
+    params = {
+        "access_token": _token(creds),
+        "fields": "id,name,status,adset_id,campaign_id,creative{id}",
+        "limit": 500,
+    }
+    return await _paginate(f"{BASE_URL}/{acct}/ads", params)
+
+
+async def list_creatives(creds: "AccountCredentials | None" = None) -> list[dict]:
+    """List ad creatives (video/carousel/image) with metadata."""
+    acct = _ad_account(creds)
+    params = {
+        "access_token": _token(creds),
+        "fields": (
+            "id,name,object_type,thumbnail_url,video_id,"
+            "object_story_spec,asset_feed_spec,effective_object_story_id"
+        ),
+        "limit": 500,
+    }
+    return await _paginate(f"{BASE_URL}/{acct}/adcreatives", params)
+
+
 async def create_lookalike_audience(
     origin_audience_id: str,
     name: str,

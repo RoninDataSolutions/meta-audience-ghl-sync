@@ -74,6 +74,37 @@ def extract_ghl_attribution(contact: dict) -> dict:
     }
 
 
+def parse_client_reference_id(crid: str | None) -> dict:
+    """
+    Decode Stripe's client_reference_id into attribution fields.
+
+    Format (set by the Webflow site's head snippet):
+        fbclid~AbC123|utm_source~instagram|utm_campaign~yogi_spring
+
+    Tolerates malformed input — returns empty dict rather than raising, so
+    one bad pipe-segment can't kill the webhook.
+    """
+    if not crid or not isinstance(crid, str):
+        return {}
+    out: dict = {}
+    for part in crid.split("|"):
+        part = part.strip()
+        if not part or "~" not in part:
+            continue
+        k, _, v = part.partition("~")
+        k = k.strip().lower()
+        if not k or not v:
+            continue
+        try:
+            from urllib.parse import unquote
+            v = unquote(v).strip()
+        except Exception:
+            v = v.strip()
+        if v:
+            out[k] = v[:500]  # defensive cap
+    return out
+
+
 def _extract_param(url: str, param: str) -> str | None:
     try:
         values = parse_qs(urlparse(url).query).get(param, [])
@@ -182,11 +213,21 @@ async def process_conversion(
     db: Session,
     source: str = "webhook",
     creds: "AccountCredentials | None" = None,
+    account_id: str | None = None,
 ) -> dict:
     """
     Full pipeline: extract → match GHL → build CAPI event → send → store.
     Safe to call without Stripe/CAPI credentials — stores record regardless.
+
+    Credentials resolution:
+      - If `creds` is passed, use them as-is.
+      - Else if `account_id` is passed, resolve from AWS Secrets Manager.
+      - Else, fall back to env (covers default/dev case only).
     """
+    if creds is None:
+        from services.credential_resolver import resolve
+        creds = resolve(account_id=account_id, db=db)
+
     session_id = stripe_session.get("id") or stripe_session.get("session_id", "")
 
     # Deduplication
@@ -206,6 +247,14 @@ async def process_conversion(
     ghl_attribution: dict = {}
     if ghl_contact:
         ghl_attribution = extract_ghl_attribution(ghl_contact)
+
+    # Merge attribution from Stripe's client_reference_id (set by Webflow head
+    # snippet). These values came straight from the ad click URL and beat the
+    # GHL-derived ones, which are reconstructed from form-submission referrers.
+    crid_attribution = parse_client_reference_id(stripe_session.get("client_reference_id"))
+    for key, value in crid_attribution.items():
+        if value:
+            ghl_attribution[key] = value
 
     # Build CAPI event
     event, event_id = build_capi_event(stripe_data, ghl_attribution, creds=creds)

@@ -71,7 +71,33 @@ def _scheduled_daily_run():
                     .first()
                 )
 
-                # Part 2: Stripe → CAPI conversion sync
+                # Part 2: Meta Insights pull (F1)
+                try:
+                    from services import meta_insights
+                    logger.info("Daily run: pulling Meta insights...")
+                    await meta_insights.run_nightly(account_id=None, db=db, days_back=3)
+                except Exception as e:
+                    logger.error(f"Daily run: meta insights pull failed: {e}", exc_info=True)
+
+                # Part 3: Cohort LTV snapshot recompute (F3)
+                try:
+                    from services import cohort_ltv
+                    logger.info("Daily run: recomputing cohort LTV snapshots...")
+                    cohort_ltv.snapshot_all(db)
+                except Exception as e:
+                    logger.error(f"Daily run: cohort snapshot failed: {e}", exc_info=True)
+
+                # Part 4: Drain Stripe→EventBridge→SQS conversion queue.
+                # Each drained message hits process_conversion, which runs the
+                # full match → GHL attribution → CAPI send pipeline.
+                try:
+                    from services import sqs_conversion_drain
+                    logger.info("Daily run: draining SQS conversion queue...")
+                    await sqs_conversion_drain.drain_queue(db)
+                except Exception as e:
+                    logger.error(f"Daily run: SQS drain failed: {e}", exc_info=True)
+
+                # Part 5: Stripe → CAPI conversion sync (historical / fallback)
                 if settings.STRIPE_SECRET_KEY:
                     logger.info("Daily run: starting conversion sync...")
                     result = await run_transaction_sync(db, days_back=7)

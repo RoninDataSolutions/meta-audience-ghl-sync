@@ -52,13 +52,18 @@ def parse_arg(flag: str, default: str | None = None) -> str | None:
 
 
 async def fetch_audience_meta(audience_id: str, creds) -> dict:
-    """Returns delivery status + approximated_count for a Custom Audience."""
+    """Returns delivery status + approximate match-count bounds for a Custom Audience."""
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.get(
             f"{BASE_URL}/{audience_id}",
             params={
                 "access_token": _token(creds),
-                "fields": "id,name,subtype,approximate_count,delivery_status,operation_status",
+                # Meta v21 deprecated approximate_count → bounds
+                "fields": (
+                    "id,name,subtype,"
+                    "approximate_count_lower_bound,approximate_count_upper_bound,"
+                    "delivery_status,operation_status"
+                ),
             },
         )
         resp.raise_for_status()
@@ -105,11 +110,16 @@ async def main() -> int:
 
         try:
             meta = await fetch_audience_meta(buyer["audience_id"], creds)
-            approx = meta.get("approximate_count")
+            lo = meta.get("approximate_count_lower_bound")
+            hi = meta.get("approximate_count_upper_bound")
             op_status = (meta.get("operation_status") or {}).get("description") or "—"
             delivery = (meta.get("delivery_status") or {}).get("description") or "—"
+            if lo is None and hi is None:
+                approx_str = "—  (still processing)"
+            else:
+                approx_str = f"{lo or '?'} – {hi or '?'}"
             print(f"   Buyers  id={buyer['audience_id']}")
-            print(f"      approx_matched : {approx}")
+            print(f"      approx_matched : {approx_str}")
             print(f"      operation      : {op_status}")
             print(f"      delivery       : {delivery}")
         except httpx.HTTPStatusError as e:

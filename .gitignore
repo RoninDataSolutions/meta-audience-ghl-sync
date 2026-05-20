@@ -11,3 +11,14 @@ dist/
 .DS_Store
 .claude/
 backend/scripts/out/
+
+# Customer / Stripe exports — contain PII, never commit
+*.csv
+docs/*.csv
+yogisoul_all_buyers_*.csv
+
+# Ad creatives, receipts, video files — too large / unrelated to source
+*.mp4
+*.mov
+Receipt-*.pdf
+ads/
