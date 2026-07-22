@@ -938,6 +938,38 @@ def summarize_demographic_breakdown(rows: list[dict], total_spend: float) -> lis
 # ---------------------------------------------------------------------------
 
 
+def _extract_text(data: dict) -> str:
+    """Return the first text block from a Messages API response.
+
+    On current models (e.g. Sonnet 5) adaptive thinking can emit a thinking
+    block before the text block, so content[0] is not guaranteed to be the
+    answer. Scan for the first non-empty text block instead.
+    """
+    for block in data.get("content", []):
+        if block.get("type") == "text" and block.get("text"):
+            return block["text"]
+    return (data.get("content") or [{}])[0].get("text", "")
+
+
+def _parse_ai_json(raw_text: str) -> dict:
+    """Parse a JSON object from an AI response.
+
+    Tolerates markdown fences and surrounding prose — some models (e.g. Opus
+    4.8) narrate before or after the JSON, which plain json.loads rejects with
+    "Extra data". Falls back to decoding the first balanced object.
+    """
+    text = _strip_markdown_fences(raw_text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    start = text.find("{")
+    if start != -1:
+        obj, _ = json.JSONDecoder().raw_decode(text[start:])
+        return obj
+    raise ValueError("No parseable JSON object in AI response")
+
+
 def _strip_markdown_fences(text: str) -> str:
     """Remove ```json ... ``` fences from AI response."""
     text = text.strip()
@@ -955,7 +987,7 @@ def _strip_markdown_fences(text: str) -> str:
 async def analyze_with_claude(payload_str: str, api_key: str) -> dict:
     """POST to Anthropic API (claude-sonnet-4-20250514). Returns parsed JSON or {"error": ...}."""
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=300.0) as client:
             resp = await client.post(
                 "https://api.anthropic.com/v1/messages",
                 headers={
@@ -964,17 +996,19 @@ async def analyze_with_claude(payload_str: str, api_key: str) -> dict:
                     "content-type": "application/json",
                 },
                 json={
-                    "model": "claude-sonnet-4-20250514",
-                    "max_tokens": 12000,
+                    "model": "claude-sonnet-5",
+                    "max_tokens": 16000,
+                    # Sonnet 5 defaults to adaptive thinking when omitted; keep it
+                    # off so the full token budget goes to the JSON answer and the
+                    # first content block stays a text block.
+                    "thinking": {"type": "disabled"},
                     "system": AUDIT_SYSTEM_PROMPT,
                     "messages": [{"role": "user", "content": payload_str}],
                 },
             )
             resp.raise_for_status()
             data = resp.json()
-            raw_text = data["content"][0]["text"]
-            cleaned = _strip_markdown_fences(raw_text)
-            return json.loads(cleaned)
+            return _parse_ai_json(_extract_text(data))
     except Exception as e:
         logger.error(f"Claude analysis failed: {e}")
         return {"error": str(e)}
@@ -992,7 +1026,7 @@ async def analyze_with_claude_opus(payload_str: str, api_key: str) -> dict:
                     "content-type": "application/json",
                 },
                 json={
-                    "model": "claude-opus-4-7",
+                    "model": "claude-opus-4-8",
                     "max_tokens": 16000,
                     "system": AUDIT_SYSTEM_PROMPT,
                     "messages": [{"role": "user", "content": payload_str}],
@@ -1000,9 +1034,7 @@ async def analyze_with_claude_opus(payload_str: str, api_key: str) -> dict:
             )
             resp.raise_for_status()
             data = resp.json()
-            raw_text = data["content"][0]["text"]
-            cleaned = _strip_markdown_fences(raw_text)
-            return json.loads(cleaned)
+            return _parse_ai_json(_extract_text(data))
     except Exception as e:
         logger.error(f"Claude Opus analysis failed: {e}")
         return {"error": str(e)}
@@ -1029,9 +1061,7 @@ async def analyze_with_openai(payload_str: str, api_key: str) -> dict:
             )
             resp.raise_for_status()
             data = resp.json()
-            raw_text = data["choices"][0]["message"]["content"]
-            cleaned = _strip_markdown_fences(raw_text)
-            return json.loads(cleaned)
+            return _parse_ai_json(data["choices"][0]["message"]["content"])
     except Exception as e:
         logger.error(f"OpenAI analysis failed: {e}")
         return {"error": str(e)}
@@ -1119,7 +1149,7 @@ async def fetch_conversation_insights(
     if not settings.CLAUDE_API_KEY:
         return {"error": "Claude API key required for summarization"}
 
-    from api.ghl_client import fetch_conversations, fetch_conversation_messages
+    from clients.ghl_client import fetch_conversations, fetch_conversation_messages
 
     conversations = await fetch_conversations(days=days, max_count=120, creds=creds)
     if not conversations:
@@ -1231,7 +1261,7 @@ async def fetch_ltv_insights(
     if not ghl_ok:
         return {"error": "GHL not configured"}
 
-    from api.ghl_client import get_custom_fields, get_all_contacts
+    from clients.ghl_client import get_custom_fields, get_all_contacts
     from datetime import timezone, timedelta
     from collections import defaultdict
     import statistics
@@ -1502,7 +1532,7 @@ async def build_audit_payload(
     if ghl_ok:
         # Fetch contacts once and feed both LTV and geographic enrichments
         try:
-            from api.ghl_client import get_all_contacts
+            from clients.ghl_client import get_all_contacts
             ghl_contacts = await get_all_contacts(creds=creds)
         except Exception as e:
             logger.warning(f"Could not pre-fetch GHL contacts for enrichment: {e}")
