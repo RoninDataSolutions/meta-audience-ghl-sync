@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import type { AdAccount, Conversion, ConversionStats } from "../types";
-import { getConversions, getConversionDetail, retryConversion } from "../api";
+import { getConversions, getConversionDetail, retryConversion, syncAllConversions } from "../api";
 
 function fmtDate(s: string | null) {
   if (!s) return "—";
@@ -169,6 +169,8 @@ export default function ConversionsPage({ selectedAccount }: { selectedAccount: 
   const [filterSource, setFilterSource] = useState("");
   const [viewingId, setViewingId] = useState<number | null>(null);
   const [retryingId, setRetryingId] = useState<number | null>(null);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [syncMsg, setSyncMsg] = useState<string>("");
   const [error, setError] = useState("");
 
   const load = useCallback(async () => {
@@ -203,6 +205,20 @@ export default function ConversionsPage({ selectedAccount }: { selectedAccount: 
     }
   };
 
+  const handleSyncAll = async () => {
+    setSyncingAll(true);
+    setSyncMsg("");
+    try {
+      await syncAllConversions(selectedAccount?.account_id, 7);
+      setSyncMsg("Started in background — drains SQS, then pulls Stripe history, then CAPI-backfills. Refresh in 1-2 min.");
+      setTimeout(load, 5000);
+    } catch (e: any) {
+      setSyncMsg(`Sync failed: ${e.message}`);
+    } finally {
+      setSyncingAll(false);
+    }
+  };
+
   const totalPages = Math.ceil(total / PAGE_SIZE);
   const page = Math.floor(offset / PAGE_SIZE) + 1;
 
@@ -212,6 +228,23 @@ export default function ConversionsPage({ selectedAccount }: { selectedAccount: 
 
   return (
     <main className="dashboard">
+      <div className="card" style={{ marginBottom: "1rem", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "1rem", flexWrap: "wrap" }}>
+        <div>
+          <h2 style={{ margin: 0 }}>Conversion Sync</h2>
+          <div style={{ fontSize: "0.85rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
+            Drains SQS (real-time Stripe webhooks), pulls last 7 days of Stripe history, and re-fires CAPI for any unsent events.
+          </div>
+          {syncMsg && (
+            <div style={{ fontSize: "0.78rem", marginTop: "0.4rem", color: syncMsg.startsWith("Sync failed") ? "var(--danger)" : "var(--success)" }}>
+              {syncMsg}
+            </div>
+          )}
+        </div>
+        <button className="btn btn-primary" onClick={handleSyncAll} disabled={syncingAll}>
+          {syncingAll ? "Starting…" : "Sync Conversions Now"}
+        </button>
+      </div>
+
       {/* Stats row */}
       {stats && (
         <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", marginBottom: "0.25rem" }}>

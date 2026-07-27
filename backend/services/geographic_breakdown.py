@@ -293,7 +293,7 @@ async def build_geographic_breakdown(
     # Auto-discover LTV field if not provided
     if ltv_field_uuid is None:
         try:
-            from api.ghl_client import get_custom_fields
+            from clients.ghl_client import get_custom_fields
             fields = await get_custom_fields(creds=creds)
             ltv_field = next((f for f in fields if f.get("fieldKey") == "contact.ltv"), None)
             ltv_field_uuid = ltv_field.get("id") if ltv_field else None
@@ -333,7 +333,7 @@ async def build_geographic_breakdown(
         still_missing = [c for c in paying if not _resolve_contact_state(c)]
         if still_missing:
             try:
-                from api.ghl_client import enrich_contacts_with_address
+                from clients.ghl_client import enrich_contacts_with_address
                 await enrich_contacts_with_address(still_missing, creds=creds)
                 logger.info(f"GHL detail enriched {len(still_missing)} contacts as Stripe fallback")
             except Exception as e:

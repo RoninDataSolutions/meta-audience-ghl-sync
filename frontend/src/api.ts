@@ -228,6 +228,129 @@ export async function retryConversion(id: number): Promise<{ status: string; id:
   return request(`/api/conversions/${id}/retry`, { method: "POST" });
 }
 
+export async function syncAllConversions(
+  accountId?: string,
+  daysBack: number = 7,
+): Promise<{ status: string; days_back: number; account_id: string | null }> {
+  const params = new URLSearchParams({ days_back: String(daysBack) });
+  if (accountId) params.set("account_id", accountId);
+  return request(`/api/conversions/sync-all?${params.toString()}`, { method: "POST" });
+}
+
+// ── Health (attribution watcher + anomalies) ─────────────────────────────────
+
+export interface AttributionHealth {
+  window_hours: number;
+  window_start: string;
+  window_end: string;
+  totals: {
+    conversions: number;
+    real_fbclid: number;
+    placeholder_fbclid: number;
+    null_fbclid: number;
+    attribution_rate: number;
+  };
+  placeholder_examples: Record<string, number>;
+  capi: {
+    sent: number;
+    pending: number;
+    failed: number;
+    success_rate: number;
+    recent_errors: string[];
+  };
+  top_utm_campaigns: { campaign: string; count: number }[];
+  severity: "ok" | "warning" | "critical";
+  alerts: string[];
+}
+
+export async function getAttributionHealth(hours: number = 24): Promise<AttributionHealth> {
+  return request(`/api/health/attribution?hours=${hours}`);
+}
+
+export async function emailAttributionHealth(force: boolean = false): Promise<{
+  emailed: boolean;
+  report: AttributionHealth;
+}> {
+  return request(`/api/health/attribution/email?force=${force}`, { method: "POST" });
+}
+
+export interface AnomalyItem {
+  severity: "critical" | "warning" | "info";
+  rule: string;
+  entity_type: string;
+  entity_id: string;
+  entity_name: string;
+  message: string;
+}
+
+export interface AnomalyReport {
+  generated_at: string;
+  account_id: string;
+  window: {
+    current: { since: string; until: string };
+    previous: { since: string; until: string };
+  };
+  anomalies: AnomalyItem[];
+  counts: { total: number; critical: number; warning: number; info: number };
+}
+
+export async function getAnomalies(
+  accountId?: string,
+  windowDays: number = 7,
+): Promise<AnomalyReport> {
+  const params = new URLSearchParams({ window_days: String(windowDays) });
+  if (accountId) params.set("account_id", accountId);
+  return request(`/api/anomalies?${params.toString()}`);
+}
+
+// ── Tokens (live validation + code audit) ────────────────────────────────────
+
+export interface TokenStatus {
+  service: string;
+  field: string;
+  used_for: string;
+  source: string;
+  masked_key: string;
+  valid: boolean;
+  error?: string;
+  detail?: any;
+  dataset_id?: string;
+  location_id?: string;
+  location_name?: string;
+}
+
+export interface TokenValidationReport {
+  account_id: string | null;
+  checked_at: string;
+  services: TokenStatus[];
+  summary: { valid: number; invalid: number; total: number };
+}
+
+export async function getTokenValidation(accountId?: string): Promise<TokenValidationReport> {
+  const qs = accountId ? `?account_id=${encodeURIComponent(accountId)}` : "";
+  return request(`/api/health/tokens${qs}`);
+}
+
+export interface TokenAuditHit {
+  file: string;
+  line: number;
+  token: string;
+  snippet: string;
+  kind: "direct" | "presence_check" | "fallback" | "migration" | "by_design";
+}
+
+export interface TokenAuditReport {
+  checked_at: string;
+  repo_root: string;
+  fields_searched: string[];
+  counts: Record<string, number>;
+  hits: TokenAuditHit[];
+}
+
+export async function getTokenAudit(): Promise<TokenAuditReport> {
+  return request(`/api/health/token-audit`);
+}
+
 // ── Heat Map ─────────────────────────────────────────────────────────────────
 
 export async function generateHeatmap(

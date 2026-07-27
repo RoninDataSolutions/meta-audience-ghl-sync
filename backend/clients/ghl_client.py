@@ -107,6 +107,37 @@ async def get_contact_detail(
         return data.get("contact") if isinstance(data, dict) and "contact" in data else data
 
 
+async def update_contact(
+    contact_id: str,
+    fields: dict,
+    creds: "AccountCredentials | None" = None,
+) -> dict | None:
+    """
+    PUT updates to a single GHL contact. `fields` is a flat dict of GHL contact
+    keys (e.g. {"city": "Mountain View", "state": "CA", "postalCode": "94040",
+    "country": "US"}). Empty values are dropped so we don't overwrite real data
+    with blanks. Returns the updated contact, or None on 404.
+    """
+    clean = {k: v for k, v in fields.items() if v not in (None, "", [])}
+    if not clean:
+        return None
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await _request_with_retry(
+            client, "PUT",
+            f"{BASE_URL}/contacts/{contact_id}",
+            headers=_headers(creds),
+            json=clean,
+        )
+        if resp.status_code == 404:
+            return None
+        if resp.status_code >= 400:
+            logger.error(f"GHL update_contact {contact_id} failed: {resp.status_code} {resp.text}")
+            resp.raise_for_status()
+        data = resp.json()
+        return data.get("contact") if isinstance(data, dict) and "contact" in data else data
+
+
 async def enrich_contacts_with_address(
     contacts: list[dict],
     creds: "AccountCredentials | None" = None,

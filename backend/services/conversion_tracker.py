@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 from sqlalchemy.orm import Session
 
-from api.ghl_client import get_all_contacts
+from clients.ghl_client import get_all_contacts
 from config import settings
 from models import MatchedConversion
 from services.identity_resolver import match_stripe_to_ghl, normalize_phone
@@ -72,6 +72,97 @@ def extract_ghl_attribution(contact: dict) -> dict:
         "zip": (contact.get("postalCode") or "").strip(),
         "country": (contact.get("country") or "US").strip(),
     }
+
+
+async def _sync_address_to_ghl(
+    ghl_contact: dict,
+    stripe_addr: dict,
+    creds: "AccountCredentials | None",
+) -> None:
+    """
+    PUT only the address fields GHL is missing. Idempotent and safe to call
+    on every webhook — won't overwrite richer GHL data.
+
+    Maps stripe_addr keys (city/state/zip/country) → GHL keys.
+    """
+    from clients.ghl_client import update_contact
+
+    missing = {}
+    if stripe_addr.get("city") and not ghl_contact.get("city"):
+        missing["city"] = stripe_addr["city"]
+    if stripe_addr.get("state") and not ghl_contact.get("state"):
+        missing["state"] = stripe_addr["state"]
+    if stripe_addr.get("zip") and not ghl_contact.get("postalCode"):
+        missing["postalCode"] = stripe_addr["zip"]
+    if stripe_addr.get("country") and not ghl_contact.get("country"):
+        missing["country"] = stripe_addr["country"]
+
+    if not missing:
+        return
+    try:
+        await update_contact(ghl_contact["id"], missing, creds=creds)
+        logger.info(f"Synced address to GHL contact {ghl_contact['id']}: {missing}")
+    except Exception as e:
+        # Non-fatal — CAPI still fires with the address from stripe_addr.
+        logger.warning(f"Failed to sync address to GHL contact {ghl_contact['id']}: {e}")
+
+
+def extract_stripe_address(stripe_session: dict) -> dict:
+    """
+    Pull billing address from a Stripe Checkout Session payload. Stripe sets
+    customer_details.address when the Payment Link requires billing address.
+
+    Returns a dict shaped like ghl_attribution so it merges cleanly:
+        {city, state, zip, country}
+    Empty fields are omitted, so callers can dict.update without clobbering.
+    """
+    if not isinstance(stripe_session, dict):
+        return {}
+    cd = stripe_session.get("customer_details") or {}
+    addr = cd.get("address") if isinstance(cd, dict) else None
+    if not isinstance(addr, dict):
+        return {}
+    out = {}
+    if addr.get("city"):
+        out["city"] = addr["city"].strip()
+    if addr.get("state"):
+        out["state"] = addr["state"].strip()
+    if addr.get("postal_code"):
+        out["zip"] = addr["postal_code"].strip()
+    if addr.get("country"):
+        out["country"] = addr["country"].strip()
+    return out
+
+
+def parse_client_reference_id(crid: str | None) -> dict:
+    """
+    Decode Stripe's client_reference_id into attribution fields.
+
+    Format (set by the Webflow site's head snippet):
+        fbclid~AbC123|utm_source~instagram|utm_campaign~yogi_spring
+
+    Tolerates malformed input — returns empty dict rather than raising, so
+    one bad pipe-segment can't kill the webhook.
+    """
+    if not crid or not isinstance(crid, str):
+        return {}
+    out: dict = {}
+    for part in crid.split("|"):
+        part = part.strip()
+        if not part or "~" not in part:
+            continue
+        k, _, v = part.partition("~")
+        k = k.strip().lower()
+        if not k or not v:
+            continue
+        try:
+            from urllib.parse import unquote
+            v = unquote(v).strip()
+        except Exception:
+            v = v.strip()
+        if v:
+            out[k] = v[:500]  # defensive cap
+    return out
 
 
 def _extract_param(url: str, param: str) -> str | None:
@@ -161,7 +252,13 @@ def build_capi_event(
     return event, event_id
 
 
+class CapiDisabledError(Exception):
+    """Raised when CAPI_ENABLED is false — callers mark the record 'skipped'."""
+
+
 async def send_to_meta_capi(event: dict, dataset_id: str, access_token: str) -> dict:
+    if not settings.CAPI_ENABLED:
+        raise CapiDisabledError("CAPI disabled (CAPI_ENABLED=false — audit-only mode)")
     url = f"https://graph.facebook.com/v21.0/{dataset_id}/events"
     payload = {"data": [event], "access_token": access_token}
     if settings.CAPI_TEST_EVENT_CODE:
@@ -177,16 +274,107 @@ async def send_to_meta_capi(event: dict, dataset_id: str, access_token: str) -> 
 
 # ── Full pipeline ────────────────────────────────────────────────────────────
 
+async def resend_conversion(
+    conv_id: int,
+    db: Session,
+    creds: "AccountCredentials | None" = None,
+    account_id: str | None = None,
+) -> dict:
+    """
+    Rebuild and re-send a previously-sent CAPI event with FRESH attribution
+    (GHL contact + any newly-populated Stripe address). Reuses the original
+    event_id so Meta merges the richer user_data into the existing event
+    rather than counting it twice.
+
+    Use case: backfilled GHL data after the original send. Without same
+    event_id, this would over-count purchases.
+    """
+    if creds is None:
+        from services.credential_resolver import resolve
+        creds = resolve(account_id=account_id, db=db)
+
+    dataset_id = creds.meta_capi_dataset_id or settings.META_CAPI_DATASET_ID
+    capi_token = creds.meta_capi_access_token or settings.META_CAPI_ACCESS_TOKEN
+    if not dataset_id or not capi_token:
+        return {"status": "skipped", "reason": "CAPI credentials not configured"}
+
+    conv = db.query(MatchedConversion).filter_by(id=conv_id).first()
+    if not conv:
+        return {"status": "not_found", "id": conv_id}
+    if not conv.capi_event_id:
+        return {"status": "skipped", "reason": "no event_id on record — original send never completed",
+                "id": conv_id}
+
+    # Re-fetch current GHL contact so we pick up address fields written since
+    # the original send.
+    from clients.ghl_client import get_all_contacts
+    ghl_attribution: dict = {}
+    if conv.ghl_contact_id:
+        contacts = await get_all_contacts(creds=creds)
+        ghl_contact = next((c for c in contacts if c.get("id") == conv.ghl_contact_id), None)
+        if ghl_contact:
+            # Re-fetch full record (list API omits address — see ghl_client.get_contact_detail)
+            from clients.ghl_client import get_contact_detail
+            full = await get_contact_detail(conv.ghl_contact_id, creds=creds)
+            if full:
+                ghl_attribution = extract_ghl_attribution(full)
+
+    stripe_data = {
+        "session_id": conv.stripe_session_id,
+        "customer_id": conv.stripe_customer_id,
+        "email": conv.stripe_email or "",
+        "phone": conv.stripe_phone or "",
+        "name": conv.stripe_name or "",
+        "amount_cents": conv.amount_cents,
+        "currency": conv.currency,
+        "created_at": conv.stripe_created_at,
+    }
+
+    # conv.stripe_created_at comes back tz-naive from Postgres — match it.
+    event_age_days = (datetime.utcnow() - conv.stripe_created_at).days
+    if event_age_days > 90:
+        return {"status": "too_old", "event_age_days": event_age_days, "id": conv_id}
+    action_source = "physical_store" if event_age_days > 7 else "website"
+
+    event, _ = build_capi_event(stripe_data, ghl_attribution, action_source, creds=creds)
+    # CRITICAL: reuse the original event_id so Meta merges, not duplicates.
+    event["event_id"] = conv.capi_event_id
+
+    try:
+        response = await send_to_meta_capi(event, dataset_id, capi_token)
+        conv.capi_response = response
+        conv.capi_sent_at = datetime.now(timezone.utc)
+        db.commit()
+        return {"status": "resent", "id": conv_id, "event_id": conv.capi_event_id,
+                "user_data_keys": sorted(event.get("user_data", {}).keys())}
+    except CapiDisabledError as e:
+        return {"status": "skipped", "id": conv_id, "error": str(e)}
+    except Exception as e:
+        conv.capi_error = f"resend failed: {e}"
+        db.commit()
+        return {"status": "failed", "id": conv_id, "error": str(e)}
+
+
 async def process_conversion(
     stripe_session: dict,
     db: Session,
     source: str = "webhook",
     creds: "AccountCredentials | None" = None,
+    account_id: str | None = None,
 ) -> dict:
     """
     Full pipeline: extract → match GHL → build CAPI event → send → store.
     Safe to call without Stripe/CAPI credentials — stores record regardless.
+
+    Credentials resolution:
+      - If `creds` is passed, use them as-is.
+      - Else if `account_id` is passed, resolve from AWS Secrets Manager.
+      - Else, fall back to env (covers default/dev case only).
     """
+    if creds is None:
+        from services.credential_resolver import resolve
+        creds = resolve(account_id=account_id, db=db)
+
     session_id = stripe_session.get("id") or stripe_session.get("session_id", "")
 
     # Deduplication
@@ -206,6 +394,28 @@ async def process_conversion(
     ghl_attribution: dict = {}
     if ghl_contact:
         ghl_attribution = extract_ghl_attribution(ghl_contact)
+
+    # Merge billing address from the Stripe Checkout Session. Stripe collects
+    # this on paid (and most free) checkouts when the Payment Link requires
+    # it. We only FILL blanks — never overwrite richer GHL data.
+    stripe_addr = extract_stripe_address(stripe_session)
+    for key, value in stripe_addr.items():
+        if value and not ghl_attribution.get(key):
+            ghl_attribution[key] = value
+
+    # Push the new address back to GHL so the contact record stays in sync
+    # (fixes the "GHL has email/phone but no city/state/zip" case we hit on
+    # the historical backfill). Best-effort: log + continue on error.
+    if ghl_contact and stripe_addr:
+        await _sync_address_to_ghl(ghl_contact, stripe_addr, creds)
+
+    # Merge attribution from Stripe's client_reference_id (set by Webflow head
+    # snippet). These values came straight from the ad click URL and beat the
+    # GHL-derived ones, which are reconstructed from form-submission referrers.
+    crid_attribution = parse_client_reference_id(stripe_session.get("client_reference_id"))
+    for key, value in crid_attribution.items():
+        if value:
+            ghl_attribution[key] = value
 
     # Build CAPI event
     event, event_id = build_capi_event(stripe_data, ghl_attribution, creds=creds)
@@ -266,6 +476,11 @@ async def process_conversion(
         )
         return {"status": "sent", "id": record.id, "match": match_result["match_method"]}
 
+    except CapiDisabledError as e:
+        record.capi_status = "skipped"
+        record.capi_error = str(e)
+        db.commit()
+        return {"status": "skipped", "id": record.id, "match": match_result["match_method"]}
     except Exception as e:
         record.capi_status = "failed"
         record.capi_error = str(e)

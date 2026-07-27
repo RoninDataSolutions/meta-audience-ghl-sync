@@ -157,6 +157,32 @@ def _fallback_from_env() -> AccountCredentials:
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
+def default_account_id(db) -> Optional[str]:
+    """
+    Webhook and retry endpoints don't carry an account_id in their payload.
+    Return the first active AdAccount with an aws_secret_name configured so
+    those paths resolve credentials from SM, not env.
+
+    Multi-account in future: resolve by Stripe account id from the event,
+    or by URL prefix / API key. For now this assumes one production account.
+    """
+    if not db:
+        return None
+    try:
+        from models import AdAccount
+        record = (
+            db.query(AdAccount)
+            .filter(AdAccount.is_active.is_(True))
+            .filter(AdAccount.aws_secret_name.isnot(None))
+            .order_by(AdAccount.id.asc())
+            .first()
+        )
+        return record.account_id if record else None
+    except Exception as e:
+        logger.warning(f"default_account_id lookup failed: {e}")
+        return None
+
+
 def resolve(account_id: Optional[str] = None, db=None) -> AccountCredentials:
     """
     Return credentials for the given account_id.

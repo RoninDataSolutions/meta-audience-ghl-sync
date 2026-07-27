@@ -852,9 +852,9 @@ New FastAPI router mounted at `/api/conversions`.
 
 #### Endpoints
 
-**`POST /api/webhooks/stripe-conversion`**
+**`POST /api/webhooks/stripe-conversion`** — **DEPRECATED & REMOVED (2026-05-20).**
 
-Stripe webhook endpoint for real-time conversion tracking. Configure in Stripe Dashboard → Developers → Webhooks → Add endpoint.
+Real-time Stripe ingestion now flows through Stripe → AWS EventBridge partner event source → SQS (`ghl-sync-stripe-conversions`) → `backend/services/sqs_conversion_drain.py`. The drain runs from the scheduler and calls the same `conversion_tracker.process_conversion` core. Disable the corresponding Stripe Dashboard webhook endpoint after confirming EventBridge delivery is live. The block below is kept for historical context.
 
 Event types to listen for: `checkout.session.completed`
 
@@ -1488,12 +1488,11 @@ thefuzz>=0.22.0
 python-Levenshtein>=0.25.0
 ```
 
-### Stripe webhook configuration
+### Stripe ingestion configuration (replaces deprecated webhook)
 
-In Stripe Dashboard → Developers → Webhooks → Add endpoint:
-- URL: `https://your-app-domain/api/webhooks/stripe-conversion`
-- Events: `checkout.session.completed`
-- This is a separate webhook from the existing sync webhook (they can coexist)
+Stripe → AWS EventBridge partner event source → SQS queue `ghl-sync-stripe-conversions` → `services/sqs_conversion_drain.py`. The drain runs on the scheduler interval and calls the same `process_conversion` core the legacy webhook used.
+
+Legacy webhook (`POST /api/webhooks/stripe-conversion`) was removed 2026-05-20; disable the corresponding endpoint in Stripe Dashboard once EventBridge delivery is confirmed.
 
 ---
 
@@ -1558,8 +1557,10 @@ FULL STRIPE HISTORY SYNC (one-time, then ongoing):
         → Product details stay in YOUR database — never sent to Meta
 
 REAL-TIME CONVERSION TRACKING (going forward):
-    Stripe checkout.session.completed webhook
-        → /api/webhooks/stripe-conversion
+    Stripe checkout.session.completed
+        → AWS EventBridge (Stripe partner event source)
+        → SQS queue ghl-sync-stripe-conversions
+        → services/sqs_conversion_drain.py (drained on scheduler interval)
         → Extract email, phone, name, amount (no product info)
         → Check identity_map for cached match
         → If no cache: match against GHL contacts (email → phone → fuzzy name)

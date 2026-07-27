@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
 
-from api import ghl_client, meta_client
+from clients import ghl_client, meta_client
 from models import SyncConfig, SyncRun, SyncContact, SyncStatus
 from services.hasher import prepare_contact_row
 from services.normalizer import normalize_and_stats

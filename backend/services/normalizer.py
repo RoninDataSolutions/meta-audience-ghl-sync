@@ -2,7 +2,7 @@ import logging
 import statistics
 from typing import Any
 
-from api.claude_client import normalize_ltv_values
+from clients.claude_client import normalize_ltv_values
 
 logger = logging.getLogger(__name__)
 

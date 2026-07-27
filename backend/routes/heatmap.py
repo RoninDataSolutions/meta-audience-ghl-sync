@@ -78,20 +78,17 @@ async def generate_heatmap(
     """
     from services.credential_resolver import resolve
     from services.geographic_breakdown import build_geographic_breakdown
-    from api.ghl_client import get_all_contacts
+    from clients.ghl_client import get_all_contacts
 
     # Clamp days to a sane range
     days = max(1, min(int(days), 365))
 
-    # Normalize account id
-    if account_id:
-        normalized = account_id if account_id.startswith("act_") else f"act_{account_id}"
-    else:
-        normalized = (
-            settings.META_AD_ACCOUNT_ID
-            if settings.META_AD_ACCOUNT_ID.startswith("act_")
-            else f"act_{settings.META_AD_ACCOUNT_ID}"
-        )
+    # Resolve account_id: explicit param → DB-configured default → env fallback.
+    # Previously fell straight through to settings.META_AD_ACCOUNT_ID which
+    # broke multi-account installs.
+    from services.credential_resolver import default_account_id as _default_acct
+    raw_account = account_id or _default_acct(db) or settings.META_AD_ACCOUNT_ID
+    normalized = raw_account if raw_account.startswith("act_") else f"act_{raw_account}"
 
     creds = resolve(normalized, db)
     token = creds.meta_access_token or settings.META_ACCESS_TOKEN
@@ -157,18 +154,13 @@ async def heatmap_pdf(
     from services.credential_resolver import resolve
     from services.geographic_breakdown import build_geographic_breakdown
     from services.heatmap_pdf import generate_heatmap_pdf
-    from api.ghl_client import get_all_contacts
+    from clients.ghl_client import get_all_contacts
 
     days = max(1, min(int(days), 365))
 
-    if account_id:
-        normalized = account_id if account_id.startswith("act_") else f"act_{account_id}"
-    else:
-        normalized = (
-            settings.META_AD_ACCOUNT_ID
-            if settings.META_AD_ACCOUNT_ID.startswith("act_")
-            else f"act_{settings.META_AD_ACCOUNT_ID}"
-        )
+    from services.credential_resolver import default_account_id as _default_acct
+    raw_account = account_id or _default_acct(db) or settings.META_AD_ACCOUNT_ID
+    normalized = raw_account if raw_account.startswith("act_") else f"act_{raw_account}"
 
     creds = resolve(normalized, db)
     token = creds.meta_access_token or settings.META_ACCESS_TOKEN

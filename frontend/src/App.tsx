@@ -12,8 +12,10 @@ import AuditPage from "./pages/AuditPage";
 import AccountsPage from "./pages/AccountsPage";
 import ConversionsPage from "./pages/ConversionsPage";
 import HeatMapPage from "./pages/HeatMapPage";
+import HealthPage from "./pages/HealthPage";
+import TokensPage from "./pages/TokensPage";
 
-type Tab = "sync" | "audit" | "heatmap" | "conversions" | "accounts";
+type Tab = "sync" | "audit" | "heatmap" | "conversions" | "health" | "tokens" | "accounts";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<Tab>("sync");
@@ -120,8 +122,6 @@ export default function App() {
     <div className="app">
       <Header
         syncStatus={syncStatus}
-        onSyncNow={handleSyncNow}
-        syncing={syncing}
         locationName={locationName}
         accounts={accounts}
         selectedAccount={selectedAccount}
@@ -129,7 +129,7 @@ export default function App() {
       />
 
       <nav className="tab-nav">
-        {(["sync", "audit", "heatmap", "conversions", "accounts"] as Tab[]).map((tab) => (
+        {(["sync", "audit", "heatmap", "conversions", "health", "tokens", "accounts"] as Tab[]).map((tab) => (
           <button
             key={tab}
             className={`tab-btn${activeTab === tab ? " tab-btn--active" : ""}`}
@@ -139,6 +139,8 @@ export default function App() {
               : tab === "audit" ? "Audit"
               : tab === "heatmap" ? "Heat Map"
               : tab === "conversions" ? "Conversions"
+              : tab === "health" ? "Health"
+              : tab === "tokens" ? "Tokens"
               : "Accounts"}
           </button>
         ))}
@@ -146,6 +148,22 @@ export default function App() {
 
       {activeTab === "sync" && (
         <main className="dashboard">
+          <div className="card" style={{ marginBottom: "1.5rem", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div>
+              <h2 style={{ margin: 0 }}>GHL → Meta Audience Sync</h2>
+              <div style={{ fontSize: "0.85rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
+                Pulls GHL contacts, hashes PII, uploads value-based Custom Audience + Lookalike to Meta.
+              </div>
+            </div>
+            <button
+              className="btn btn-primary"
+              onClick={handleSyncNow}
+              disabled={syncing || syncStatus?.is_running}
+            >
+              {(syncing || syncStatus?.is_running) ? "Syncing…" : "Sync Audience Now"}
+            </button>
+          </div>
+
           <div className="dashboard-grid">
             <ConfigPanel config={config} onSaved={loadConfig} accountId={accountId} />
             <StatusPanel
@@ -172,6 +190,8 @@ export default function App() {
       {activeTab === "audit" && <AuditPage selectedAccount={selectedAccount} />}
       {activeTab === "heatmap" && <HeatMapPage selectedAccount={selectedAccount} />}
       {activeTab === "conversions" && <ConversionsPage selectedAccount={selectedAccount} />}
+      {activeTab === "health" && <HealthPage selectedAccount={selectedAccount} />}
+      {activeTab === "tokens" && <TokensPage selectedAccount={selectedAccount} />}
       {activeTab === "accounts" && <AccountsPage onAccountsChanged={() => getAccounts().then((d) => setAccounts(d.accounts))} />}
 
       {selectedRunId !== null && (

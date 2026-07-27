@@ -161,7 +161,32 @@ def send_audit_email(
         raise
 
 
-def send_combined_sync_email(sync_run, conversion_stats: dict | None) -> None:
+def _format_anomaly_html(anomaly_result: dict | None) -> str:
+    """Render the F6 anomaly digest as an HTML section. Empty/None → empty string."""
+    if not anomaly_result or not anomaly_result.get("anomalies"):
+        return ""
+    counts = anomaly_result.get("counts", {})
+    rows = []
+    for a in anomaly_result["anomalies"][:25]:  # cap for email length
+        sev = (a.get("severity") or "info").upper()
+        color = {"CRITICAL": "#c0392b", "WARNING": "#d68910", "INFO": "#34495e"}.get(sev, "#34495e")
+        rows.append(
+            f"<li><span style='color:{color};font-weight:600'>{sev}</span> "
+            f"— {a.get('message', '')}</li>"
+        )
+    extra = ""
+    if len(anomaly_result["anomalies"]) > 25:
+        extra = f"<p><em>… and {len(anomaly_result['anomalies']) - 25} more.</em></p>"
+    return f"""
+    <h3>⚠️ Anomalies (last 7 days vs prior)</h3>
+    <p>{counts.get('critical', 0)} critical · {counts.get('warning', 0)} warning · {counts.get('info', 0)} info</p>
+    <ul>{''.join(rows)}</ul>
+    {extra}"""
+
+
+def send_combined_sync_email(
+    sync_run, conversion_stats: dict | None, anomaly_result: dict | None = None,
+) -> None:
     """Single daily email combining LTV sync results and CAPI conversion sync."""
     stats = sync_run.normalization_stats or {}
     dist = stats.get("distribution", [0] * 10)
@@ -215,6 +240,7 @@ def send_combined_sync_email(sync_run, conversion_stats: dict | None) -> None:
         <li>Bottom 40%: {bottom_40} contacts</li>
     </ul>
     {conversion_html}
+    {_format_anomaly_html(anomaly_result)}
     """
     _send_email(subject, html)
 
@@ -227,4 +253,22 @@ def send_test_email() -> None:
     <p>Your SMTP configuration is working correctly.</p>
     <p>You will receive notifications at this address for sync results.</p>
     """
+    _send_email(subject, html)
+
+
+def send_attribution_health_email(report, account_label: str = "YogiSoul") -> None:
+    """Email the daily attribution-health report.
+
+    `report` is a services.attribution_watcher.AttributionReport. Imported
+    locally to avoid a circular dependency at module load time.
+    """
+    from services.attribution_watcher import format_report_html
+
+    sev = report.severity
+    prefix = {"critical": "[CRITICAL]", "warning": "[WARNING]", "ok": "[OK]"}.get(sev, "")
+    subject = (
+        f"{prefix} {account_label} Attribution Health — "
+        f"{report.total_conversions} conversions in last {report.window_hours}h"
+    ).strip()
+    html = format_report_html(report, account_label=account_label)
     _send_email(subject, html)

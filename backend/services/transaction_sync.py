@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from api.ghl_client import get_all_contacts
+from clients.ghl_client import get_all_contacts
 from config import settings
 from models import ContactLtv, StripeTransaction
 from services.identity_resolver import match_stripe_to_ghl, normalize_phone
@@ -119,17 +119,24 @@ async def run_transaction_sync(
     db: Session,
     days_back: int | None = None,
     limit: int = 5000,
+    account_id: str | None = None,
 ) -> dict:
     """
     Pull all Stripe PaymentIntents + orphan Charges, store in stripe_transactions,
     match each to a GHL contact, then recompute LTV.
-    Requires STRIPE_SECRET_KEY.
+
+    Credentials resolve via credential_resolver — per-account Stripe key in
+    AWS Secrets takes precedence over the env fallback.
     """
-    if not settings.STRIPE_SECRET_KEY:
+    from services.credential_resolver import resolve
+
+    creds = resolve(account_id=account_id, db=db)
+    stripe_api_key = creds.stripe_secret_key or settings.STRIPE_SECRET_KEY
+    if not stripe_api_key:
         return {"status": "skipped", "reason": "STRIPE_SECRET_KEY not configured"}
 
     import stripe as stripe_lib
-    stripe_lib.api_key = settings.STRIPE_SECRET_KEY
+    stripe_lib.api_key = stripe_api_key
 
     since_ts = None
     if days_back:
@@ -277,19 +284,29 @@ async def run_capi_backfill(
     limit: int = 500,
     dry_run: bool = False,
     retry_failed: bool = False,
+    account_id: str | None = None,
 ) -> dict:
     """
     Walk stripe_transactions and send to Meta CAPI.
     - Events ≤7 days old:  action_source="website"
     - Events 8–90 days:    action_source="physical_store" (Meta offline signals)
     - Events >90 days:     skipped (Meta hard limit)
-    Requires META_CAPI_DATASET_ID + META_CAPI_ACCESS_TOKEN.
+
+    Credentials are resolved via services.credential_resolver — so per-account
+    AWS Secrets Manager values take priority over the env-var fallback. Without
+    this, accounts that store CAPI tokens in SM (the production path) silently
+    used the stale env-var copy.
     """
-    from services.conversion_tracker import build_capi_event, extract_ghl_attribution, send_to_meta_capi
+    from services.conversion_tracker import CapiDisabledError, build_capi_event, extract_ghl_attribution, send_to_meta_capi
+
+    if not settings.CAPI_ENABLED:
+        return {"status": "skipped", "reason": "CAPI disabled (CAPI_ENABLED=false — audit-only mode)"}
+    from services.credential_resolver import resolve
     from models import MatchedConversion
 
-    dataset_id = settings.META_CAPI_DATASET_ID
-    capi_token = settings.META_CAPI_ACCESS_TOKEN
+    creds = resolve(account_id=account_id, db=db)
+    dataset_id = creds.meta_capi_dataset_id or settings.META_CAPI_DATASET_ID
+    capi_token = creds.meta_capi_access_token or settings.META_CAPI_ACCESS_TOKEN
     if not dataset_id or not capi_token:
         return {"status": "skipped", "reason": "CAPI credentials not configured"}
 
@@ -354,7 +371,7 @@ async def run_capi_backfill(
         ghl_contact = contacts_map.get(txn.ghl_contact_id) if txn.ghl_contact_id else None
         ghl_attribution = extract_ghl_attribution(ghl_contact) if ghl_contact else {}
 
-        event, event_id = build_capi_event(stripe_data, ghl_attribution, action_source)
+        event, event_id = build_capi_event(stripe_data, ghl_attribution, action_source, creds=creds)
 
         if record is None:
             record = MatchedConversion(

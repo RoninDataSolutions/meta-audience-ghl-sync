@@ -40,6 +40,7 @@ def _scheduled_daily_run():
     db = SessionLocal()
     sync_run = None
     conversion_stats = None
+    anomaly_result = None
 
     try:
         config = db.query(SyncConfig).order_by(SyncConfig.id.desc()).first()
@@ -57,12 +58,18 @@ def _scheduled_daily_run():
         asyncio.set_event_loop(loop)
         try:
             async def _run():
-                nonlocal sync_run, conversion_stats
+                nonlocal sync_run, conversion_stats, anomaly_result
 
                 # Part 1: GHL → Meta audience sync (email suppressed)
-                logger.info("Daily run: starting GHL-Meta sync...")
-                await sync_service.run_sync(config.id, db, skip_email=True)
-                sync_run = db.query(SyncConfig).get(config.id)  # refresh
+                # Wrapped so a failure here (e.g. dead meta_access_token) doesn't
+                # block Parts 2-6 — Stripe conversion drain MUST keep running
+                # even when audience sync is broken. Caller still gets a failure
+                # email via send_combined_sync_email's sync_run.status check.
+                try:
+                    logger.info("Daily run: starting GHL-Meta sync...")
+                    await sync_service.run_sync(config.id, db, skip_email=True)
+                except Exception as e:
+                    logger.error(f"Daily run: GHL-Meta sync failed: {e}", exc_info=True)
                 from models import SyncRun
                 sync_run = (
                     db.query(SyncRun)
@@ -71,7 +78,46 @@ def _scheduled_daily_run():
                     .first()
                 )
 
-                # Part 2: Stripe → CAPI conversion sync
+                # Part 2: Meta Insights pull (F1)
+                try:
+                    from services import meta_insights
+                    logger.info("Daily run: pulling Meta insights...")
+                    await meta_insights.run_nightly(account_id=None, db=db, days_back=3)
+                except Exception as e:
+                    logger.error(f"Daily run: meta insights pull failed: {e}", exc_info=True)
+
+                # Part 3: Cohort LTV snapshot recompute (F3)
+                try:
+                    from services import cohort_ltv
+                    logger.info("Daily run: recomputing cohort LTV snapshots...")
+                    cohort_ltv.snapshot_all(db)
+                except Exception as e:
+                    logger.error(f"Daily run: cohort snapshot failed: {e}", exc_info=True)
+
+                # Part 4: Drain Stripe→EventBridge→SQS conversion queue.
+                # Each drained message hits process_conversion, which runs the
+                # full match → GHL attribution → CAPI send pipeline.
+                try:
+                    from services import sqs_conversion_drain
+                    logger.info("Daily run: draining SQS conversion queue...")
+                    await sqs_conversion_drain.drain_queue(db)
+                except Exception as e:
+                    logger.error(f"Daily run: SQS drain failed: {e}", exc_info=True)
+
+                # Part 5: Anomaly digest (F6) — runs AFTER insights so the rules
+                # see today's data. Result is bundled into the daily email.
+                try:
+                    from services import anomaly_detector
+                    logger.info("Daily run: running anomaly detection...")
+                    anomaly_result = anomaly_detector.detect_anomalies(
+                        account_id=None, db=db, window_days=7,
+                    )
+                    logger.info(f"Daily run: {anomaly_result['counts']['total']} anomalies detected")
+                except Exception as e:
+                    logger.error(f"Daily run: anomaly detection failed: {e}", exc_info=True)
+                    anomaly_result = None
+
+                # Part 6: Stripe → CAPI conversion sync (historical / fallback)
                 if settings.STRIPE_SECRET_KEY:
                     logger.info("Daily run: starting conversion sync...")
                     result = await run_transaction_sync(db, days_back=7)
@@ -91,7 +137,7 @@ def _scheduled_daily_run():
         # Send one combined email
         if sync_run:
             try:
-                email_service.send_combined_sync_email(sync_run, conversion_stats)
+                email_service.send_combined_sync_email(sync_run, conversion_stats, anomaly_result)
             except Exception as e:
                 logger.error(f"Failed to send combined sync email: {e}")
 
@@ -107,6 +153,20 @@ def _scheduled_daily_run():
         db.close()
 
 
+def _scheduled_attribution_health_check():
+    """Daily attribution-health watcher — separate from the sync job so a
+    sync failure doesn't suppress the health email."""
+    from services.attribution_watcher import run_daily_check
+
+    db = SessionLocal()
+    try:
+        run_daily_check(db, send_email_on_ok=False)
+    except Exception as e:
+        logger.error(f"Attribution health check failed: {e}")
+    finally:
+        db.close()
+
+
 def start_scheduler():
     global _scheduler
     cron_kwargs = _parse_cron(settings.SYNC_SCHEDULE_CRON)
@@ -118,8 +178,28 @@ def start_scheduler():
         name="Daily GHL-Meta + Conversion Sync",
         replace_existing=True,
     )
+    # Attribution health check runs 30 min after the main sync — covers any
+    # conversions the sync itself emits, plus the prior 24h baseline.
+    health_cron = dict(cron_kwargs)
+    base_minute = cron_kwargs.get("minute", "0")
+    try:
+        health_cron["minute"] = str((int(base_minute) + 30) % 60)
+        if int(base_minute) + 30 >= 60:
+            health_cron["hour"] = str((int(cron_kwargs.get("hour", "0")) + 1) % 24)
+    except (ValueError, TypeError):
+        health_cron["minute"] = "30"
+    _scheduler.add_job(
+        _scheduled_attribution_health_check,
+        trigger=CronTrigger(**health_cron),
+        id="attribution_health_check",
+        name="Daily Attribution Health Check",
+        replace_existing=True,
+    )
     _scheduler.start()
-    logger.info(f"Scheduler started with cron: {settings.SYNC_SCHEDULE_CRON}")
+    logger.info(
+        f"Scheduler started: daily_run @ {settings.SYNC_SCHEDULE_CRON}, "
+        f"attribution_health_check @ {health_cron}"
+    )
 
 
 def shutdown_scheduler():

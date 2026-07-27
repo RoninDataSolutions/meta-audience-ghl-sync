@@ -253,6 +253,138 @@ class ContactIdentityMap(Base):
     )
 
 
+# ── F1: Meta Insights ingester ──────────────────────────────────────────────
+
+
+class AdCreative(Base):
+    """
+    Snapshot of a Meta ad creative. Stored once per (account_id, creative_id);
+    re-fetched if name/asset_hash changes. Lets us join performance back to a
+    stable creative even when Meta renames the ad.
+    """
+    __tablename__ = "ad_creatives"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(String(50), nullable=False, index=True)
+    creative_id = Column(String(100), nullable=False)
+    ad_id = Column(String(100), nullable=True, index=True)
+    name = Column(String(500), nullable=True)
+    format = Column(String(20), nullable=True)  # video | carousel | image
+    thumbnail_url = Column(Text, nullable=True)
+    video_id = Column(String(100), nullable=True)
+    primary_text = Column(Text, nullable=True)
+    headline = Column(Text, nullable=True)
+    asset_hash = Column(String(128), nullable=True, index=True)
+    raw = Column(JSON, nullable=True)
+    first_seen_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    last_seen_at = Column(DateTime, default=lambda: datetime.now(timezone.utc),
+                          onupdate=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint("account_id", "creative_id", name="uq_creative_account"),
+    )
+
+
+class AdsetAudience(Base):
+    """
+    Many-to-many junction: which custom/lookalike audiences each adset
+    targets. One adset can include several audiences (e.g. tier 1 + tier 3
+    lookalikes), so we can't store this on CampaignPerformance directly.
+    Refreshed nightly alongside the insights pull.
+    """
+    __tablename__ = "adset_audiences"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(String(50), nullable=False, index=True)
+    adset_id = Column(String(100), nullable=False, index=True)
+    audience_id = Column(String(100), nullable=False, index=True)
+    relation = Column(String(20), nullable=False, default="included")  # included | excluded
+    last_seen_at = Column(DateTime, default=lambda: datetime.now(timezone.utc),
+                          onupdate=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "adset_id", "audience_id", "relation",
+            name="uq_adset_audience",
+        ),
+    )
+
+
+class CampaignPerformance(Base):
+    """
+    Per-day performance row from Meta Marketing API /insights.
+    Idempotent on (account_id, ad_id, date_start, breakdown_key).
+    breakdown_key encodes the breakdown dimensions for this row
+    (e.g. "region:CA", "age:25-34|gender:female", or "" for un-broken-down).
+    """
+    __tablename__ = "campaign_performance"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(String(50), nullable=False, index=True)
+    campaign_id = Column(String(100), nullable=True, index=True)
+    campaign_name = Column(String(500), nullable=True)
+    adset_id = Column(String(100), nullable=True, index=True)
+    adset_name = Column(String(500), nullable=True)
+    ad_id = Column(String(100), nullable=True, index=True)
+    ad_name = Column(String(500), nullable=True)
+    audience_id = Column(String(100), nullable=True, index=True)
+
+    date_start = Column(String(20), nullable=False, index=True)
+    date_stop = Column(String(20), nullable=False)
+    breakdown_key = Column(String(255), nullable=False, default="")
+
+    spend = Column(Numeric(12, 2), nullable=True)
+    impressions = Column(BigInteger, nullable=True)
+    reach = Column(BigInteger, nullable=True)
+    frequency = Column(Numeric(8, 4), nullable=True)
+    clicks = Column(Integer, nullable=True)
+    ctr = Column(Numeric(8, 4), nullable=True)
+    cpm = Column(Numeric(10, 4), nullable=True)
+    cpc = Column(Numeric(10, 4), nullable=True)
+    conversions = Column(Integer, nullable=True)
+    conversion_value = Column(Numeric(12, 2), nullable=True)
+    roas = Column(Numeric(10, 4), nullable=True)
+
+    raw = Column(JSON, nullable=True)
+    fetched_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "ad_id", "date_start", "breakdown_key",
+            name="uq_perf_ad_day_breakdown",
+        ),
+    )
+
+
+# ── F3: Cohort LTV ──────────────────────────────────────────────────────────
+
+
+class LtvCohortSnapshot(Base):
+    """
+    A row per (cohort_key, day_offset) pair. cohort_key is "YYYY-MM|source"
+    where source is utm_source from MatchedConversion, falling back to
+    'unknown'. day_offset ∈ {0, 7, 30, 60, 90, 180, 365}. cohort entry =
+    contact's first_purchase_at.
+    """
+    __tablename__ = "ltv_cohort_snapshots"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    cohort_key = Column(String(100), nullable=False, index=True)
+    cohort_month = Column(String(20), nullable=False, index=True)
+    cohort_source = Column(String(100), nullable=False, default="unknown")
+    cohort_size = Column(Integer, nullable=False)
+    day_offset = Column(Integer, nullable=False)
+    cum_revenue = Column(Numeric(12, 2), nullable=False, default=0)
+    cum_buyers = Column(Integer, nullable=False, default=0)
+    repeat_buyers = Column(Integer, nullable=False, default=0)
+    ltv_per_acquired = Column(Numeric(12, 4), nullable=False, default=0)
+    computed_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint("cohort_key", "day_offset", name="uq_cohort_day"),
+    )
+
+
 class HeatmapSnapshot(Base):
     """
     A point-in-time snapshot of the Geo ROAS heat map for a given account
