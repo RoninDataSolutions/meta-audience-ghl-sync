@@ -77,7 +77,7 @@ from playbook_common import (
 
 bootstrap_path()
 
-from api.meta_client import BASE_URL, _ad_account, _token  # noqa: E402
+from clients.meta_client import BASE_URL, _ad_account, _token  # noqa: E402
 from services.credential_resolver import resolve  # noqa: E402
 from database import SessionLocal  # noqa: E402
 

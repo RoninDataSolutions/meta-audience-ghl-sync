@@ -42,7 +42,7 @@ from playbook_common import (
 bootstrap_path()
 
 from database import SessionLocal  # noqa: E402
-from api.ghl_client import (  # noqa: E402
+from clients.ghl_client import (  # noqa: E402
     fetch_conversations,
     get_all_contacts,
     get_custom_fields,

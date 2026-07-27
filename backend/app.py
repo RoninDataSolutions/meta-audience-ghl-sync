@@ -56,36 +56,16 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="GHL Meta Audience Sync", lifespan=lifespan)
 
-# Register API routes
-from routes.config_routes import router as config_router
-from routes.sync_routes import router as sync_router
-from routes.email_routes import router as email_router
-from routes.performance_routes import router as performance_router
-from routes.cohort_routes import router as cohort_router
-from routes.forecast_routes import router as forecast_router
-from routes.anomaly_routes import router as anomaly_router
-from routes.funnel_routes import router as funnel_router
-from routes.reconciler_routes import router as reconciler_router
-from routes.overlap_routes import router as overlap_router
-from routers.accounts import router as accounts_router
-from routers.audit import router as audit_router
-from routers.conversions import router as conversions_router
-from routers.heatmap import router as heatmap_router
+# Register API routes — every module under backend/routes/ that exposes `router`
+# gets mounted under /api. To add a new route module, just create the file.
+import importlib
+import pkgutil
+import routes as _routes_pkg
 
-app.include_router(config_router, prefix="/api")
-app.include_router(sync_router, prefix="/api")
-app.include_router(email_router, prefix="/api")
-app.include_router(performance_router, prefix="/api")
-app.include_router(cohort_router, prefix="/api")
-app.include_router(forecast_router, prefix="/api")
-app.include_router(anomaly_router, prefix="/api")
-app.include_router(funnel_router, prefix="/api")
-app.include_router(reconciler_router, prefix="/api")
-app.include_router(overlap_router, prefix="/api")
-app.include_router(accounts_router, prefix="/api")
-app.include_router(audit_router, prefix="/api")
-app.include_router(conversions_router, prefix="/api")
-app.include_router(heatmap_router, prefix="/api")
+for _mod_info in pkgutil.iter_modules(_routes_pkg.__path__):
+    _mod = importlib.import_module(f"routes.{_mod_info.name}")
+    if hasattr(_mod, "router"):
+        app.include_router(_mod.router, prefix="/api")
 
 # Serve frontend static files
 static_dir = os.path.join(os.path.dirname(__file__), "static")

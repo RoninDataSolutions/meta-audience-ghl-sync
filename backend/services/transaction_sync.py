@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from api.ghl_client import get_all_contacts
+from clients.ghl_client import get_all_contacts
 from config import settings
 from models import ContactLtv, StripeTransaction
 from services.identity_resolver import match_stripe_to_ghl, normalize_phone
@@ -297,7 +297,10 @@ async def run_capi_backfill(
     this, accounts that store CAPI tokens in SM (the production path) silently
     used the stale env-var copy.
     """
-    from services.conversion_tracker import build_capi_event, extract_ghl_attribution, send_to_meta_capi
+    from services.conversion_tracker import CapiDisabledError, build_capi_event, extract_ghl_attribution, send_to_meta_capi
+
+    if not settings.CAPI_ENABLED:
+        return {"status": "skipped", "reason": "CAPI disabled (CAPI_ENABLED=false — audit-only mode)"}
     from services.credential_resolver import resolve
     from models import MatchedConversion
 

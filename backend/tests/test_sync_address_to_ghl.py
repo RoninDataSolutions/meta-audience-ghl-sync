@@ -18,7 +18,7 @@ def captured(monkeypatch):
         calls.append((contact_id, fields))
         return {"id": contact_id, **fields}
 
-    monkeypatch.setattr("api.ghl_client.update_contact", fake_update)
+    monkeypatch.setattr("clients.ghl_client.update_contact", fake_update)
     return calls
 
 
@@ -71,7 +71,7 @@ async def test_ghl_error_is_swallowed(monkeypatch):
     """Failed GHL update must not break the CAPI pipeline. Log + continue."""
     async def boom(*args, **kwargs):
         raise RuntimeError("GHL 500")
-    monkeypatch.setattr("api.ghl_client.update_contact", boom)
+    monkeypatch.setattr("clients.ghl_client.update_contact", boom)
 
     # Should not raise
     await conversion_tracker._sync_address_to_ghl(

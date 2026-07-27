@@ -22,7 +22,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from api.ghl_client import get_all_contacts
+from clients.ghl_client import get_all_contacts
 from database import SessionLocal
 from models import StripeTransaction
 from services.identity_resolver import match_stripe_to_ghl

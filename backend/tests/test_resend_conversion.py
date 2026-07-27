@@ -74,8 +74,8 @@ def stub_ghl(monkeypatch):
             "country": "US",
         }
 
-    monkeypatch.setattr("api.ghl_client.get_all_contacts", fake_all_contacts)
-    monkeypatch.setattr("api.ghl_client.get_contact_detail", fake_detail)
+    monkeypatch.setattr("clients.ghl_client.get_all_contacts", fake_all_contacts)
+    monkeypatch.setattr("clients.ghl_client.get_contact_detail", fake_detail)
 
 
 @pytest.mark.asyncio

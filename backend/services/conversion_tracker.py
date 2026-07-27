@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 from sqlalchemy.orm import Session
 
-from api.ghl_client import get_all_contacts
+from clients.ghl_client import get_all_contacts
 from config import settings
 from models import MatchedConversion
 from services.identity_resolver import match_stripe_to_ghl, normalize_phone
@@ -85,7 +85,7 @@ async def _sync_address_to_ghl(
 
     Maps stripe_addr keys (city/state/zip/country) → GHL keys.
     """
-    from api.ghl_client import update_contact
+    from clients.ghl_client import update_contact
 
     missing = {}
     if stripe_addr.get("city") and not ghl_contact.get("city"):
@@ -252,7 +252,13 @@ def build_capi_event(
     return event, event_id
 
 
+class CapiDisabledError(Exception):
+    """Raised when CAPI_ENABLED is false — callers mark the record 'skipped'."""
+
+
 async def send_to_meta_capi(event: dict, dataset_id: str, access_token: str) -> dict:
+    if not settings.CAPI_ENABLED:
+        raise CapiDisabledError("CAPI disabled (CAPI_ENABLED=false — audit-only mode)")
     url = f"https://graph.facebook.com/v21.0/{dataset_id}/events"
     payload = {"data": [event], "access_token": access_token}
     if settings.CAPI_TEST_EVENT_CODE:
@@ -301,14 +307,14 @@ async def resend_conversion(
 
     # Re-fetch current GHL contact so we pick up address fields written since
     # the original send.
-    from api.ghl_client import get_all_contacts
+    from clients.ghl_client import get_all_contacts
     ghl_attribution: dict = {}
     if conv.ghl_contact_id:
         contacts = await get_all_contacts(creds=creds)
         ghl_contact = next((c for c in contacts if c.get("id") == conv.ghl_contact_id), None)
         if ghl_contact:
             # Re-fetch full record (list API omits address — see ghl_client.get_contact_detail)
-            from api.ghl_client import get_contact_detail
+            from clients.ghl_client import get_contact_detail
             full = await get_contact_detail(conv.ghl_contact_id, creds=creds)
             if full:
                 ghl_attribution = extract_ghl_attribution(full)
@@ -341,6 +347,8 @@ async def resend_conversion(
         db.commit()
         return {"status": "resent", "id": conv_id, "event_id": conv.capi_event_id,
                 "user_data_keys": sorted(event.get("user_data", {}).keys())}
+    except CapiDisabledError as e:
+        return {"status": "skipped", "id": conv_id, "error": str(e)}
     except Exception as e:
         conv.capi_error = f"resend failed: {e}"
         db.commit()
@@ -468,6 +476,11 @@ async def process_conversion(
         )
         return {"status": "sent", "id": record.id, "match": match_result["match_method"]}
 
+    except CapiDisabledError as e:
+        record.capi_status = "skipped"
+        record.capi_error = str(e)
+        db.commit()
+        return {"status": "skipped", "id": record.id, "match": match_result["match_method"]}
     except Exception as e:
         record.capi_status = "failed"
         record.capi_error = str(e)

@@ -19,7 +19,7 @@ from typing import Any
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from api import meta_client
+from clients import meta_client
 from models import AdCreative, AdsetAudience, CampaignPerformance
 from services.credential_resolver import resolve
 

@@ -42,7 +42,7 @@ bootstrap_path()
 import hashlib  # noqa: E402
 import re  # noqa: E402
 
-from api.meta_client import create_custom_audience, upload_users  # noqa: E402
+from clients.meta_client import create_custom_audience, upload_users  # noqa: E402
 from services.credential_resolver import resolve  # noqa: E402
 from database import SessionLocal  # noqa: E402
 

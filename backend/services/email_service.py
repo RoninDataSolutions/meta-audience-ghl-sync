@@ -254,3 +254,21 @@ def send_test_email() -> None:
     <p>You will receive notifications at this address for sync results.</p>
     """
     _send_email(subject, html)
+
+
+def send_attribution_health_email(report, account_label: str = "YogiSoul") -> None:
+    """Email the daily attribution-health report.
+
+    `report` is a services.attribution_watcher.AttributionReport. Imported
+    locally to avoid a circular dependency at module load time.
+    """
+    from services.attribution_watcher import format_report_html
+
+    sev = report.severity
+    prefix = {"critical": "[CRITICAL]", "warning": "[WARNING]", "ok": "[OK]"}.get(sev, "")
+    subject = (
+        f"{prefix} {account_label} Attribution Health — "
+        f"{report.total_conversions} conversions in last {report.window_hours}h"
+    ).strip()
+    html = format_report_html(report, account_label=account_label)
+    _send_email(subject, html)

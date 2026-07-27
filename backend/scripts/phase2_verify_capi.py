@@ -37,7 +37,7 @@ bootstrap_path()
 
 from database import SessionLocal  # noqa: E402
 from models import MatchedConversion  # noqa: E402
-from api.ghl_client import get_all_contacts  # noqa: E402
+from clients.ghl_client import get_all_contacts  # noqa: E402
 from services.conversion_tracker import build_capi_event, extract_ghl_attribution  # noqa: E402
 from services.credential_resolver import resolve  # noqa: E402
 

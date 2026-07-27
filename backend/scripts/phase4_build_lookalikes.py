@@ -34,7 +34,7 @@ from playbook_common import (
 
 bootstrap_path()
 
-from api.meta_client import (  # noqa: E402
+from clients.meta_client import (  # noqa: E402
     BASE_URL,
     _token,
     create_lookalike_audience,

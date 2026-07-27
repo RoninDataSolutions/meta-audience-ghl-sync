@@ -14,7 +14,7 @@ import json
 import sys
 from pathlib import Path
 
-from api.ghl_client import get_all_contacts, get_contact_detail
+from clients.ghl_client import get_all_contacts, get_contact_detail
 from services.conversion_tracker import extract_ghl_attribution
 
 

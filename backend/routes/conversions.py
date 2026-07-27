@@ -1,17 +1,20 @@
 """
 Conversion tracking router — all endpoints for:
-  - Stripe webhook (real-time)
   - CAPI backfill (historical)
   - Transaction sync (full Stripe history)
   - Conversion / transaction list views
   - Manual match management
   - LTV leaderboard
+
+Real-time Stripe ingestion is handled by EventBridge → SQS → sqs_conversion_drain.
+The legacy /webhooks/stripe-conversion endpoint was removed; configure the
+Stripe → EventBridge partner event source instead.
 """
 import logging
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
@@ -24,7 +27,6 @@ from models import (
     MatchedConversion,
     StripeTransaction,
 )
-from services.conversion_tracker import process_conversion
 from services.transaction_sync import recompute_all_ltv, run_capi_backfill, run_transaction_sync
 
 logger = logging.getLogger(__name__)
@@ -59,48 +61,6 @@ class ManualMatchRequest(BaseModel):
     ghl_contact_id: str
 
 
-# ── Stripe webhook ───────────────────────────────────────────────────────────
-
-@router.post("/webhooks/stripe-conversion")
-async def stripe_conversion_webhook(request: Request, db: Session = Depends(get_db)):
-    """
-    Real-time Stripe conversion webhook.
-    Configure in Stripe Dashboard → Developers → Webhooks.
-    Event: checkout.session.completed
-    """
-    from services.credential_resolver import default_account_id, resolve
-
-    account_id = default_account_id(db)
-    creds = resolve(account_id=account_id, db=db)
-    webhook_secret = creds.stripe_webhook_secret or settings.STRIPE_WEBHOOK_SECRET
-
-    payload = await request.body()
-    sig_header = request.headers.get("stripe-signature")
-
-    if webhook_secret:
-        try:
-            import stripe as stripe_lib
-            event = stripe_lib.Webhook.construct_event(payload, sig_header, webhook_secret)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Invalid signature: {e}")
-
-        if event["type"] != "checkout.session.completed":
-            return {"status": "ignored", "type": event["type"]}
-
-        session = event["data"]["object"].to_dict()
-    else:
-        # No webhook secret configured — accept raw JSON for testing
-        import json
-        body = json.loads(payload)
-        event_type = body.get("type", "")
-        if event_type and event_type != "checkout.session.completed":
-            return {"status": "ignored", "type": event_type}
-        session = body.get("data", {}).get("object", body)
-
-    # account_id forwarded so process_conversion can resolve CAPI creds from SM.
-    return await process_conversion(session, db, source="webhook", creds=creds, account_id=account_id)
-
-
 # ── CAPI backfill ────────────────────────────────────────────────────────────
 
 @router.post("/conversions/backfill")
@@ -133,6 +93,47 @@ async def _run_backfill_bg(
         logger.info(f"CAPI backfill complete: {result}")
     except Exception as e:
         logger.error(f"CAPI backfill error: {e}\n{traceback.format_exc()}")
+    finally:
+        db.close()
+
+
+# ── Drain + full conversion sweep ─────────────────────────────────────────────
+
+@router.post("/conversions/sync-all")
+async def sync_all_conversions(
+    background_tasks: BackgroundTasks,
+    days_back: int = 7,
+    account_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """One-button "Sync Conversions" — runs the same three steps the daily cron
+    runs, in order:
+      1. Drain SQS (any unconsumed Stripe webhook events → CAPI immediately)
+      2. Pull Stripe transaction history for the last `days_back` days
+      3. CAPI backfill for any unsent matched conversions
+    """
+    from services.credential_resolver import default_account_id
+
+    resolved_account = account_id or default_account_id(db)
+    background_tasks.add_task(_run_sync_all_bg, days_back, resolved_account)
+    return {"status": "started", "days_back": days_back, "account_id": resolved_account}
+
+
+async def _run_sync_all_bg(days_back: int, account_id: str | None):
+    import traceback
+    from services import sqs_conversion_drain
+    db = SessionLocal()
+    try:
+        drain_result = await sqs_conversion_drain.drain_queue(db)
+        logger.info(f"sync-all: drain → {drain_result}")
+        txn_result = await run_transaction_sync(db, days_back=days_back, account_id=account_id)
+        logger.info(f"sync-all: transaction sync → {txn_result}")
+        capi_result = await run_capi_backfill(
+            db, days_back=days_back, retry_failed=False, account_id=account_id,
+        )
+        logger.info(f"sync-all: CAPI backfill → {capi_result}")
+    except Exception as e:
+        logger.error(f"sync-all error: {e}\n{traceback.format_exc()}")
     finally:
         db.close()
 
@@ -388,7 +389,7 @@ def get_conversion(conv_id: int, db: Session = Depends(get_db)):
 @router.post("/conversions/{conv_id}/retry")
 async def retry_conversion(conv_id: int, db: Session = Depends(get_db)):
     """Retry a failed CAPI send."""
-    from services.conversion_tracker import build_capi_event, send_to_meta_capi
+    from services.conversion_tracker import CapiDisabledError, build_capi_event, send_to_meta_capi
     from services.credential_resolver import default_account_id, resolve
 
     conv = db.query(MatchedConversion).filter_by(id=conv_id).first()
@@ -433,6 +434,11 @@ async def retry_conversion(conv_id: int, db: Session = Depends(get_db)):
         conv.capi_error = None
         db.commit()
         return {"status": "sent", "id": conv_id}
+    except CapiDisabledError as e:
+        conv.capi_status = "skipped"
+        conv.capi_error = str(e)
+        db.commit()
+        return {"status": "skipped", "id": conv_id, "error": str(e)}
     except Exception as e:
         conv.capi_status = "failed"
         conv.capi_error = str(e)

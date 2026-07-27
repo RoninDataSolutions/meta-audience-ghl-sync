@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     STRIPE_WEBHOOK_SECRET: str = ""
 
     # Meta Conversions API — default account fallback
+    # Master kill-switch: the app is audit-only, so no path may fire events to
+    # Meta unless this is explicitly turned on. Gated inside send_to_meta_capi
+    # so every caller (webhook, SQS drain, backfill, retry, scripts) is covered.
+    CAPI_ENABLED: bool = False
     META_CAPI_DATASET_ID: str = ""
     META_CAPI_ACCESS_TOKEN: str = ""
     CAPI_EVENT_NAME: str = "Purchase"

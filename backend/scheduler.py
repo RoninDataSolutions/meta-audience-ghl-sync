@@ -61,9 +61,15 @@ def _scheduled_daily_run():
                 nonlocal sync_run, conversion_stats, anomaly_result
 
                 # Part 1: GHL → Meta audience sync (email suppressed)
-                logger.info("Daily run: starting GHL-Meta sync...")
-                await sync_service.run_sync(config.id, db, skip_email=True)
-                sync_run = db.query(SyncConfig).get(config.id)  # refresh
+                # Wrapped so a failure here (e.g. dead meta_access_token) doesn't
+                # block Parts 2-6 — Stripe conversion drain MUST keep running
+                # even when audience sync is broken. Caller still gets a failure
+                # email via send_combined_sync_email's sync_run.status check.
+                try:
+                    logger.info("Daily run: starting GHL-Meta sync...")
+                    await sync_service.run_sync(config.id, db, skip_email=True)
+                except Exception as e:
+                    logger.error(f"Daily run: GHL-Meta sync failed: {e}", exc_info=True)
                 from models import SyncRun
                 sync_run = (
                     db.query(SyncRun)
@@ -147,6 +153,20 @@ def _scheduled_daily_run():
         db.close()
 
 
+def _scheduled_attribution_health_check():
+    """Daily attribution-health watcher — separate from the sync job so a
+    sync failure doesn't suppress the health email."""
+    from services.attribution_watcher import run_daily_check
+
+    db = SessionLocal()
+    try:
+        run_daily_check(db, send_email_on_ok=False)
+    except Exception as e:
+        logger.error(f"Attribution health check failed: {e}")
+    finally:
+        db.close()
+
+
 def start_scheduler():
     global _scheduler
     cron_kwargs = _parse_cron(settings.SYNC_SCHEDULE_CRON)
@@ -158,8 +178,28 @@ def start_scheduler():
         name="Daily GHL-Meta + Conversion Sync",
         replace_existing=True,
     )
+    # Attribution health check runs 30 min after the main sync — covers any
+    # conversions the sync itself emits, plus the prior 24h baseline.
+    health_cron = dict(cron_kwargs)
+    base_minute = cron_kwargs.get("minute", "0")
+    try:
+        health_cron["minute"] = str((int(base_minute) + 30) % 60)
+        if int(base_minute) + 30 >= 60:
+            health_cron["hour"] = str((int(cron_kwargs.get("hour", "0")) + 1) % 24)
+    except (ValueError, TypeError):
+        health_cron["minute"] = "30"
+    _scheduler.add_job(
+        _scheduled_attribution_health_check,
+        trigger=CronTrigger(**health_cron),
+        id="attribution_health_check",
+        name="Daily Attribution Health Check",
+        replace_existing=True,
+    )
     _scheduler.start()
-    logger.info(f"Scheduler started with cron: {settings.SYNC_SCHEDULE_CRON}")
+    logger.info(
+        f"Scheduler started: daily_run @ {settings.SYNC_SCHEDULE_CRON}, "
+        f"attribution_health_check @ {health_cron}"
+    )
 
 
 def shutdown_scheduler():

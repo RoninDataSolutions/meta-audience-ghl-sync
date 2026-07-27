@@ -2,8 +2,6 @@ import type { SyncStatus, AdAccount } from "../types";
 
 interface Props {
   syncStatus: SyncStatus | null;
-  onSyncNow: () => void;
-  syncing: boolean;
   locationName: string;
   accounts: AdAccount[];
   selectedAccount: AdAccount | null;
@@ -12,15 +10,13 @@ interface Props {
 
 export default function Header({
   syncStatus,
-  onSyncNow,
-  syncing,
   locationName,
   accounts,
   selectedAccount,
   onSelectAccount,
 }: Props) {
   const lastRun = syncStatus?.last_run;
-  const isRunning = syncStatus?.is_running || syncing;
+  const isRunning = syncStatus?.is_running;
 
   const statusBadge = () => {
     if (isRunning) return <span className="badge running">Running</span>;
@@ -74,13 +70,6 @@ export default function Header({
           </select>
         </div>
 
-        <button
-          className="btn btn-primary"
-          onClick={onSyncNow}
-          disabled={isRunning}
-        >
-          {isRunning ? "Syncing..." : "Sync Now"}
-        </button>
       </div>
     </header>
   );
